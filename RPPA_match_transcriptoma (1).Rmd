@@ -1,0 +1,314 @@
+---
+title: "Match de anticuerpos RPPA con expresión génica (STAR-counts) — TCGA-PAAD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+Este documento hace en R lo mismo que `RPPA_match_transcriptoma.m`:
+
+1. Lee la tabla de anticuerpos RPPA de GDC (`TCGA_antibodies_descriptions.gencode.v36.tsv`).
+2. Se queda con los anticuerpos de los genes de interés.
+3. Localiza esos genes en los archivos STAR-counts (una carpeta por UUID) mediante su Ensembl ID.
+4. Extrae el TPM (`tpm_unstranded`) de esos genes en todas las muestras.
+5. Genera tablas listas para unir con los niveles de proteína RPPA (`TCGA-RPPA-pancan-clean.txt`).
+
+---
+
+## 1. Paquetes
+
+Se usan paquetes del *tidyverse*:
+
+* `readr` lee los `.tsv` de entrada y escribe los `.csv` de salida.
+* `dplyr`, `tidyr` y `purrr` manipulan las tablas.
+* `stringr` maneja texto (separar IDs, quitar versiones).
+
+Si falta alguno, instálalo con `install.packages("tidyverse")`.
+
+```{r paquetes, message=FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+```
+
+## 2. Rutas y genes de interés
+
+Aquí se definen los tres insumos:
+
+* **`ruta_rppa`**: el archivo de descripción de anticuerpos.
+* **`ruta_uuid`**: la carpeta que contiene las carpetas UUID descargadas de GDC. Dentro de cada una está el archivo `*.rna_seq.augmented_star_gene_counts.tsv`.
+* **`ruta_sheet`** (opcional): el `gdc_sample_sheet.tsv`. Permite traducir el UUID de cada archivo al barcode TCGA de la muestra (p. ej. `TCGA-XX-XXXX-01A`). Si se deja en `NA`, las columnas se nombran con el UUID.
+
+`genes_interes` es la lista de símbolos HGNC que se buscarán. Para cambiar los genes, basta con editar este vector.
+
+En R se usan `/` en las rutas de Windows (o `\\`); una sola `\` produce error.
+
+```{r rutas}
+ruta_rppa  <- "C:/Users/river/Downloads/TCGA_antibodies_descriptions.gencode.v36 (1).tsv"
+ruta_uuid  <- "C:/Users/river/Downloads/PAAD_RNAseq"
+ruta_sheet <- NA   # p. ej. "C:/Users/river/Downloads/gdc_sample_sheet.tsv"
+
+genes_interes <- c("SRC", "IRF3", "RICTOR", "MAPK7", "NOTCH1", "EGFR",
+                   "STAT3", "ESR1", "RB1", "MTOR", "EPHA2")
+```
+
+## 3. Leer la tabla de anticuerpos
+
+Se lee el `.tsv` con todas las columnas como texto. Así ningún ID se convierte accidentalmente en número. Los valores vacíos de `gene_id` y `gene_name` se reemplazan por `""` para que las operaciones de texto posteriores no fallen con `NA`.
+
+Cada fila de esta tabla es **un anticuerpo**. Un mismo gen puede tener varios anticuerpos: uno contra la proteína total y otros contra formas fosforiladas, como `SRC`, `SRC_pY416` y `SRC_pY527`.
+
+```{r leer-rppa}
+tabla_rppa <- read_tsv(ruta_rppa, col_types = cols(.default = col_character())) %>%
+  mutate(across(c(gene_id, gene_name), ~ replace_na(.x, "")))
+
+cat("Anticuerpos en el panel:", nrow(tabla_rppa), "\n")
+```
+
+## 4. Expandir a formato largo (un gen por fila)
+
+Algunos anticuerpos reconocen varias isoformas. En esos casos, `gene_name` y `gene_id` contienen varios valores separados por `/`, como `ACACA/ACACB` y `ENSG00000278540.5/ENSG00000076555.15`. Si se buscaran tal cual, ninguno coincidiría con el archivo STAR.
+
+La función `expandir()` separa ambos campos por `/` y los empareja posición por posición. Así, un anticuerpo multigén se convierte en varias filas, una por gen, y cada fila conserva su `AGID` y su `peptide_target`. Si el número de IDs y de nombres no coincide, rellena los faltantes para no perder la fila.
+
+Después se crean dos columnas:
+
+* **`ensg`**: el Ensembl ID **sin versión** (`ENSG00000187840.5` → `ENSG00000187840`). Es la llave principal del match. Es más estable que el símbolo, que cambia entre versiones de anotación.
+* **`fosfo`**: `TRUE` si el `peptide_target` contiene `_p` (p. ej. `4EBP1_pS65`), es decir, si el anticuerpo es fosfo-específico.
+
+```{r formato-largo}
+expandir <- function(ids, nms) {
+  ids <- str_trim(str_split(ids, "/")[[1]])
+  nms <- str_trim(str_split(nms, "/")[[1]])
+  n <- max(length(ids), length(nms))
+  if (length(ids) < n) ids <- c(ids, rep("", n - length(ids)))
+  if (length(nms) < n) nms <- c(nms, rep(nms[1], n - length(nms)))
+  tibble(gene_id_ver = ids, gene_name = nms)
+}
+
+rppa_largo <- tabla_rppa %>%
+  mutate(genes = map2(gene_id, gene_name, expandir)) %>%
+  select(AGID, peptide_target, antibody_origin, validation_status, genes) %>%
+  unnest(genes) %>%
+  mutate(ensg  = str_remove(gene_id_ver, "\\..*$"),
+         fosfo = str_detect(peptide_target, "_p"))
+
+cat("Filas anticuerpo-gen (panel completo):", nrow(rppa_largo), "\n")
+```
+
+## 5. Filtrar a los genes de interés
+
+Se conservan solo las filas cuyo `gene_name` está en `genes_interes`. La comparación se hace en mayúsculas para evitar fallos por capitalización.
+
+El chunk también reporta:
+
+* cuántos de los genes de interés tienen al menos un anticuerpo en el panel;
+* cuáles no tienen ninguno;
+* la tabla de anticuerpos encontrados, con su tipo (total o fosfo) y su estado de validación (`Valid` / `Caution`).
+
+```{r filtrar-genes}
+rppa_largo <- rppa_largo %>%
+  filter(toupper(gene_name) %in% toupper(genes_interes))
+
+con_anticuerpo <- toupper(genes_interes) %in% toupper(rppa_largo$gene_name)
+cat("Genes de interés con anticuerpo RPPA:",
+    sum(con_anticuerpo), "de", length(genes_interes), "\n")
+if (any(!con_anticuerpo)) {
+  cat("  Sin anticuerpo en el panel:",
+      paste(genes_interes[!con_anticuerpo], collapse = ", "), "\n")
+}
+
+rppa_largo %>%
+  select(gene_name, AGID, peptide_target, fosfo, validation_status) %>%
+  arrange(gene_name, fosfo) %>%
+  print(n = Inf)
+```
+
+## 6. Localizar los archivos STAR y leer uno como referencia
+
+`list.files()` busca recursivamente, dentro de `ruta_uuid`, todos los archivos de conteos de STAR generados por GDC.
+
+La función `leer_star()` lee un archivo con dos ajustes:
+
+* `comment = "#"` salta la primera línea (`# gene-model: GENCODE v36`), de modo que la segunda línea se usa como encabezado.
+* El filtro `str_starts(gene_id, "ENSG")` elimina las 4 filas de resumen del alineamiento (`N_unmapped`, `N_multimapping`, `N_noFeature`, `N_ambiguous`), que no son genes.
+
+El primer archivo se usa como **referencia** para obtener la lista y el orden de genes. Todos los archivos de GDC con el mismo modelo génico tienen los genes en el mismo orden; en el chunk 8 se verifica.
+
+```{r archivos-star}
+archivos <- list.files(ruta_uuid,
+                       pattern = "\\.rna_seq\\.augmented_star_gene_counts\\.tsv$",
+                       recursive = TRUE, full.names = TRUE)
+cat(length(archivos), "archivos STAR encontrados\n")
+
+leer_star <- function(f) {
+  read_tsv(f, comment = "#", show_col_types = FALSE, progress = FALSE) %>%
+    filter(str_starts(gene_id, "ENSG"))
+}
+
+ref <- leer_star(archivos[1]) %>%
+  mutate(ensg = str_remove(gene_id, "\\..*$"))
+```
+
+## 7. Match anticuerpo–gen
+
+El match se hace en dos niveles:
+
+1. **Por Ensembl ID sin versión.** `match()` devuelve, para cada fila de `rppa_largo`, la posición del gen en el archivo STAR (`idx_STAR`), o `NA` si no lo encuentra.
+2. **Por símbolo, como respaldo**, solo para las filas que no tenían ID o no coincidieron.
+
+`match_tipo` registra cómo se encontró cada fila (`ensembl`, `simbolo` o `ninguno`).
+
+Diagnósticos impresos:
+
+* **Sin match**: anticuerpos cuyo gen no aparece en el archivo STAR.
+* **Versión distinta**: filas donde el ID completo con versión (`ENSG...X.N`) difiere entre ambos archivos. Si es 0, ambos usan exactamente la misma anotación (GENCODE v36).
+
+```{r match}
+idx <- match(rppa_largo$ensg, ref$ensg)
+idx[rppa_largo$ensg == ""] <- NA
+match_tipo <- ifelse(is.na(idx), "ninguno", "ensembl")
+
+pend <- which(is.na(idx) & rppa_largo$gene_name != "")
+idx2 <- match(rppa_largo$gene_name[pend], ref$gene_name)
+idx[pend] <- idx2
+match_tipo[pend[!is.na(idx2)]] <- "simbolo"
+
+rppa_largo <- rppa_largo %>%
+  mutate(idx_STAR     = idx,
+         match_tipo   = match_tipo,
+         gene_id_STAR = ref$gene_id[idx])
+
+dif_version <- with(rppa_largo,
+  !is.na(idx_STAR) & gene_id_ver != "" & gene_id_ver != gene_id_STAR)
+
+cat("Filas anticuerpo-gen:", nrow(rppa_largo), "\n")
+cat("Match por Ensembl:", sum(match_tipo == "ensembl"),
+    "| por símbolo:", sum(match_tipo == "simbolo"),
+    "| sin match:", sum(match_tipo == "ninguno"), "\n")
+cat("Filas con versión de Ensembl distinta:", sum(dif_version), "\n")
+
+if (any(match_tipo == "ninguno")) {
+  print(filter(rppa_largo, match_tipo == "ninguno") %>%
+          select(AGID, peptide_target, gene_name, gene_id_ver))
+}
+```
+
+## 8. Matriz de TPM (genes × muestras)
+
+Este chunk recorre los archivos STAR y, de cada uno, **extrae la columna `tpm_unstranded`** en las posiciones de los genes de interés (`genes_idx`). El TPM no se calcula aquí: lo calculó GDC en su pipeline.
+
+1. Alinea las lecturas contra GRCh38 con STAR.
+2. Cuenta las lecturas por gen (GENCODE v36).
+3. Normaliza por longitud del gen y por el total de la muestra, de modo que los TPM de cada muestra suman 10⁶:
+
+$$\text{TPM}_i = \frac{c_i / L_i}{\sum_j (c_j / L_j)} \times 10^6$$
+
+Se usa la versión **unstranded** porque las librerías de TCGA no son específicas de hebra. Las columnas `stranded_*` subestiman la expresión, como se ve en el `N_noFeature` mucho mayor de esas columnas.
+
+El `stopifnot()` comprueba que cada archivo tiene exactamente los mismos genes y en el mismo orden que la referencia. Si no fuera así, las posiciones de `genes_idx` apuntarían a genes equivocados.
+
+El nombre de cada muestra es el nombre de su carpeta (el **UUID del archivo**). Si se proporcionó el sample sheet, el UUID se busca en la columna `File ID` y se reemplaza por el `Sample ID`, que es el barcode TCGA.
+
+```{r matriz-tpm}
+genes_idx <- sort(unique(na.omit(rppa_largo$idx_STAR)))
+
+tpm <- vapply(seq_along(archivos), function(k) {
+  t <- leer_star(archivos[k])
+  stopifnot("Orden de genes distinto" = identical(t$gene_id, ref$gene_id))
+  t$tpm_unstranded[genes_idx]
+}, numeric(length(genes_idx)))
+
+uuid <- basename(dirname(archivos))
+nombres_col <- uuid
+
+if (!is.na(ruta_sheet)) {
+  hoja <- read_tsv(ruta_sheet, show_col_types = FALSE)
+  j <- match(uuid, hoja$`File ID`)
+  nombres_col[!is.na(j)] <- hoja$`Sample ID`[j[!is.na(j)]]
+}
+colnames(tpm) <- make.unique(nombres_col)
+
+expr_rppa <- bind_cols(
+  tibble(gene_id   = ref$gene_id[genes_idx],
+         gene_name = ref$gene_name[genes_idx]),
+  as_tibble(tpm)
+)
+
+cat("Listo:", nrow(expr_rppa), "genes únicos x", ncol(tpm), "muestras\n")
+```
+
+## 9. TPM por anticuerpo
+
+`expr_rppa` tiene una fila por **gen**. Para integrar con proteína se necesita una fila por **anticuerpo**, porque el archivo RPPA (`TCGA-RPPA-pancan-clean.txt`) reporta un valor por `peptide_target`.
+
+Este chunk asigna a cada anticuerpo el TPM de su gen. Por eso los anticuerpos del mismo gen (p. ej. `SRC`, `SRC_pY416`, `SRC_pY527`) tienen **valores de TPM idénticos**: comparten el mismo ARNm. Los distinguirá el valor de proteína que se una después por `peptide_target`.
+
+```{r tpm-por-anticuerpo}
+fila_gen <- match(rppa_largo$idx_STAR, genes_idx)
+ok_ab    <- !is.na(fila_gen)
+
+expr_por_anticuerpo <- bind_cols(
+  rppa_largo[ok_ab, c("AGID", "peptide_target", "gene_name", "fosfo")],
+  expr_rppa[fila_gen[ok_ab], -(1:2)]
+)
+```
+
+## 10. Formato vertical: una fila por muestra
+
+Hasta aquí, las muestras están en columnas (genes × muestras). Este chunk **transpone** ambas matrices para que cada **fila sea una muestra (paciente)** y cada **columna un gen o un anticuerpo**. Es el mismo formato que usa `TCGA-RPPA-pancan-clean.txt` (muestras en filas), así que facilita la unión posterior y el análisis en R (modelos, correlaciones, `ggplot`).
+
+Las dos primeras columnas identifican la muestra:
+
+* **`file_uuid`**: el nombre de la carpeta UUID del archivo STAR.
+* **`sample_id`**: el barcode TCGA, si se dio `ruta_sheet`. Si no, repite el UUID.
+
+Después vienen los valores de TPM, con encabezado:
+
+* en `tpm_genes_vert`, el `gene_name` (`SRC`, `EGFR`, …);
+* en `tpm_ab_vert`, el `peptide_target` (`SRC`, `SRC_pY416`, `SRC_pY527`, …).
+
+Al transponer se pierden las columnas descriptivas de cada gen o anticuerpo (`gene_id`, `AGID`, `fosfo`). Esa información sigue en `rppa_largo` / `RPPA_genesInteres_match.csv`, que funciona como diccionario.
+
+```{r formato-vertical}
+info_muestra <- tibble(file_uuid = uuid, sample_id = colnames(tpm))
+
+m_genes <- t(tpm)                                   # muestras x genes
+colnames(m_genes) <- expr_rppa$gene_name
+tpm_genes_vert <- bind_cols(info_muestra, as_tibble(m_genes))
+
+m_ab <- t(as.matrix(expr_por_anticuerpo[, -(1:4)])) # muestras x anticuerpos
+colnames(m_ab) <- make.unique(expr_por_anticuerpo$peptide_target)
+tpm_ab_vert <- bind_cols(info_muestra, as_tibble(m_ab))
+
+cat("tpm_genes_vert:", nrow(tpm_genes_vert), "muestras x", ncol(m_genes), "genes\n")
+cat("tpm_ab_vert:   ", nrow(tpm_ab_vert), "muestras x", ncol(m_ab), "anticuerpos\n")
+```
+
+## 11. Guardar resultados
+
+Se generan tres tablas `.csv` (separadas por comas, con `write_csv()`) y un `.rds`. El `.rds` permite recargar todo en R con `readRDS()`, sin volver a leer los 178 archivos STAR.
+
+| Archivo | Contenido |
+|---|---|
+| `RPPA_genesInteres_match.csv` | Una fila por anticuerpo–gen: IDs, tipo de anticuerpo, posición en STAR y tipo de match |
+| `RPPA_genesInteres_TPM.csv` | TPM por gen: una fila por muestra, una columna por gen |
+| `RPPA_anticuerpos_TPM.csv` | TPM por anticuerpo: una fila por muestra, una columna por `peptide_target`; lista para unir con RPPA |
+| `RPPA_genesInteres.rds` | Todas las tablas (orientación original y vertical) y la lista de genes |
+
+```{r guardar}
+write_csv(rppa_largo,     "RPPA_genesInteres_match.csv")
+write_csv(tpm_genes_vert, "RPPA_genesInteres_TPM.csv")    # muestras x genes
+write_csv(tpm_ab_vert,    "RPPA_anticuerpos_TPM.csv")     # muestras x anticuerpos
+
+saveRDS(list(genes_interes       = genes_interes,
+             rppa_largo          = rppa_largo,
+             expr_rppa           = expr_rppa,
+             expr_por_anticuerpo = expr_por_anticuerpo,
+             tpm_genes_vert      = tpm_genes_vert,
+             tpm_ab_vert         = tpm_ab_vert),
+        "RPPA_genesInteres.rds")
+```
