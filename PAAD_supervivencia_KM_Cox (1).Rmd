@@ -1,0 +1,295 @@
+---
+title: "Kaplan–Meier, log-rank, Cox y forest plot — TCGA-PAAD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+Este documento analiza la supervivencia global (OS) de los genes de interés. Usa la cohorte generada por el control de calidad (`Cohorte_supervivencia_OS.csv`) y hace cuatro análisis: curvas de Kaplan–Meier, prueba log-rank, regresión de Cox (univariada y ajustada) y forest plot.
+
+## 0. Paquetes
+
+`survival` hace Kaplan–Meier, log-rank y Cox. `readr`, `dplyr` y `stringr` leen y manipulan las tablas, y `ggplot2` dibuja el forest plot.
+
+```{r paquetes, message=FALSE}
+library(readr)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(survival)
+```
+
+## 1. Rutas y parámetros
+
+Dónde están los archivos y cómo se verán las figuras: colores de los grupos (azul = expresión baja, naranja = expresión alta), separación entre las marcas del eje X y resolución de las imágenes.
+
+```{r rutas}
+ruta_base   <- "C:/PAP Keyla Otoño 2026/Downloaded_Data_Cohort_Pancreas"
+carpeta_sal <- file.path(ruta_base, "Resultados_Supervivencia_R")
+ruta_coh    <- file.path(carpeta_sal, "Cohorte_supervivencia_OS.csv")
+carpeta_fig <- file.path(carpeta_sal, "Figuras_KM")
+
+colores        <- c(Bajo = "#0072BD", Alto = "#D95319")
+paso_meses     <- 12    # marcas del eje X y de la tabla "en riesgo"
+resolucion_fig <- 200   # dpi de las figuras (300 si son para publicación)
+
+dir.create(carpeta_fig, showWarnings = FALSE, recursive = TRUE)
+```
+
+## 2. Funciones auxiliares
+
+Funciones que se usan más adelante: la mediana de una curva Kaplan–Meier y el dibujo de las curvas con la tabla de pacientes en riesgo. En R no hace falta programar la prueba log-rank, la corrección FDR ni la prueba de riesgos proporcionales, porque `survival` y R base ya las traen (`survdiff`, `p.adjust`, `cox.zph`).
+
+```{r funciones}
+mediana_km <- function(tiempo, evento) {
+  fit <- survfit(Surv(tiempo, evento) ~ 1)
+  unname(summary(fit)$table["median"])
+}
+
+graficar_km <- function(tiempo, evento, grupo, etiquetas, titulo, xl, ticks, con_riesgo = TRUE) {
+  fit <- survfit(Surv(tiempo, evento) ~ grupo)
+  if (con_riesgo) {
+    layout(matrix(1:2, ncol = 1), heights = c(4, 1.2))
+    par(mar = c(4, 4.5, 3, 1))
+  }
+  plot(fit, col = colores, lwd = 2, mark.time = TRUE, xlim = xl, ylim = c(0, 1.02),
+       xaxs = "i", xaxt = "n", xlab = "Meses desde el diagnóstico",
+       ylab = "Supervivencia global", main = titulo, cex.main = 0.9)
+  axis(1, at = ticks)
+  legend("topright", legend = etiquetas, col = colores, lwd = 2, bty = "n")
+  if (con_riesgo) {
+    par(mar = c(0.5, 4.5, 0, 1))
+    plot.new(); plot.window(xlim = xl, ylim = c(0, 3), xaxs = "i")
+    text(xl[1], 2.8, "En riesgo", adj = 0, font = 2, cex = 0.8)
+    for (gI in 1:2) {
+      idx <- grupo == (gI - 1)
+      text(ticks, 2.6 - gI * 0.9, sapply(ticks, function(tk) sum(tiempo[idx] >= tk)),
+           col = colores[gI], cex = 0.8)
+    }
+    layout(1)
+  }
+}
+```
+
+## 3. Leer la cohorte y preparar covariables
+
+Se lee la cohorte que generó el control de calidad y se detectan los genes por sus columnas `log2_`. Se preparan las covariables del Cox ajustado: el estadio en dos grupos (IIB–III vs I–IIA, porque I y III tienen muy pocos pacientes), la edad en décadas y la pureza en décimas, para que sus HR se lean fácilmente.
+
+```{r leer}
+D <- read_csv(ruta_coh, show_col_types = FALSE, progress = FALSE)
+cols_g <- names(D)[str_starts(names(D), "log2_")]
+genes  <- str_remove(cols_g, "^log2_")
+nG     <- length(genes)
+
+tiempo <- D$tiempo_meses
+evento <- D$evento
+cat(sprintf("Cohorte: %d pacientes | eventos: %d | censurados: %d\n",
+            nrow(D), sum(evento), sum(evento == 0)))
+cat(sprintf("Genes (%d): %s\n\n", nG, paste(genes, collapse = ", ")))
+
+# Estadio binario: IIB–III (ganglios positivos o avance local) vs I–IIA
+sin_estadio <- is.na(D$estadio) | D$estadio == ""
+D$estadio_avanzado <- as.numeric(str_starts(D$estadio, "Stage IIB") | str_starts(D$estadio, "Stage III"))
+D$estadio_avanzado[sin_estadio] <- NA
+cat("Estadio patológico:\n")
+print(count(D, estadio))
+cat(sprintf("Estadio binario -> I–IIA: %d | IIB–III: %d | sin dato: %d\n\n",
+            sum(D$estadio_avanzado == 0, na.rm = TRUE), sum(D$estadio_avanzado == 1, na.rm = TRUE),
+            sum(sin_estadio)))
+
+# Escalas que hacen interpretables los HR de las covariables
+edad10   <- D$edad / 10     # HR por cada 10 años
+pureza10 <- D$pureza * 10   # HR por cada 0.1 de pureza
+```
+
+## 4. Kaplan–Meier + log-rank por gen
+
+Para cada gen, los pacientes se dividen en expresión alta y baja usando la mediana como corte. Se dibujan las curvas de supervivencia de ambos grupos y se comparan con la prueba log-rank. También se calculan el HR de alto vs bajo y la mediana de supervivencia de cada grupo. Al final, los p se corrigen por FDR porque se prueban varios genes a la vez.
+
+```{r km-logrank, fig.width=12, fig.height=10}
+xl    <- c(0, max(tiempo) * 1.02)
+ticks <- seq(0, max(tiempo), by = paso_meses)
+
+res_km <- tibble(gen = genes, n_bajo = NA_real_, n_alto = NA_real_,
+                 eventos_bajo = NA_real_, eventos_alto = NA_real_,
+                 medianaOS_bajo = NA_real_, medianaOS_alto = NA_real_,
+                 HR_alto_vs_bajo = NA_real_, IC_inf = NA_real_, IC_sup = NA_real_,
+                 p_logrank = NA_real_)
+grupos <- list()
+
+for (k in seq_len(nG)) {
+  x     <- D[[cols_g[k]]]
+  grupo <- as.numeric(x > median(x))     # 0 = Bajo, 1 = Alto
+  grupos[[k]] <- grupo
+
+  lr  <- survdiff(Surv(tiempo, evento) ~ grupo)
+  pLR <- pchisq(lr$chisq, df = 1, lower.tail = FALSE)
+  cx  <- summary(coxph(Surv(tiempo, evento) ~ grupo, ties = "breslow"))$coefficients
+  b   <- cx[1, "coef"]; se <- cx[1, "se(coef)"]
+
+  res_km[k, -1] <- as.list(c(
+    sum(grupo == 0), sum(grupo == 1),
+    sum(evento[grupo == 0]), sum(evento[grupo == 1]),
+    mediana_km(tiempo[grupo == 0], evento[grupo == 0]),
+    mediana_km(tiempo[grupo == 1], evento[grupo == 1]),
+    exp(b), exp(b - 1.96 * se), exp(b + 1.96 * se), pLR))
+
+  etiquetas <- c(sprintf("Bajo (n = %d)", sum(grupo == 0)), sprintf("Alto (n = %d)", sum(grupo == 1)))
+  titulo    <- sprintf("%s   log-rank p = %.3g   HR = %.2f (%.2f–%.2f)",
+                       genes[k], pLR, exp(b), exp(b - 1.96 * se), exp(b + 1.96 * se))
+
+  # Figura individual con tabla de pacientes en riesgo
+  png(file.path(carpeta_fig, paste0("KM_", genes[k], ".png")),
+      width = 6.5, height = 5.6, units = "in", res = resolucion_fig)
+  graficar_km(tiempo, evento, grupo, etiquetas, titulo, xl, ticks, con_riesgo = TRUE)
+  invisible(dev.off())
+}
+
+# Panel con todos los genes
+dibujar_panel <- function() {
+  n_col <- ceiling(sqrt(nG))
+  par(mfrow = c(ceiling(nG / n_col), n_col), mar = c(4, 4, 3, 1), oma = c(0, 0, 2, 0))
+  for (k in seq_len(nG)) {
+    grupo <- grupos[[k]]
+    etiquetas <- c(sprintf("Bajo (n = %d)", sum(grupo == 0)), sprintf("Alto (n = %d)", sum(grupo == 1)))
+    graficar_km(tiempo, evento, grupo, etiquetas,
+                sprintf("%s  (p = %.3g)", genes[k], res_km$p_logrank[k]), xl, ticks, con_riesgo = FALSE)
+  }
+  mtext("Supervivencia global por expresión (corte en la mediana)", outer = TRUE, font = 2)
+  par(mfrow = c(1, 1), oma = c(0, 0, 0, 0))
+}
+dibujar_panel()
+png(file.path(carpeta_sal, "KM_panel_genes.png"), width = 13, height = 10, units = "in", res = resolucion_fig)
+dibujar_panel()
+invisible(dev.off())
+
+res_km$q_logrank <- p.adjust(res_km$p_logrank, method = "BH")
+cat("================ KAPLAN–MEIER + LOG-RANK ================\n")
+cat("(medianas de OS en meses; NA = la curva no llega a 0.5)\n")
+print(res_km, width = Inf)
+```
+
+## 5. Regresión de Cox (gen continuo)
+
+Aquí el gen entra como variable continua, sin corte, escalada para que el HR signifique "cambio de riesgo por cada desviación estándar de expresión". Por gen se ajustan dos modelos: univariado (sólo el gen) y ajustado (gen + edad + estadio + pureza). Además se verifica el supuesto de riesgos proporcionales: que el efecto del gen sea constante a lo largo del seguimiento.
+
+```{r cox}
+res_cox  <- tibble()
+coef_adj <- tibble()
+nom_cov  <- c("edad (por 10 años)", "estadio IIB–III vs I–IIA", "pureza (por 0.1)")
+
+for (k in seq_len(nG)) {
+  x <- D[[cols_g[k]]]
+  z <- (x - mean(x)) / sd(x)            # HR por cada desviación estándar
+
+  # Univariado
+  fit_u <- coxph(Surv(tiempo, evento) ~ z, ties = "breslow")
+  cu    <- summary(fit_u)$coefficients
+  ph_u  <- cox.zph(fit_u, transform = "rank")$table
+
+  # Multivariado (casos completos)
+  dat <- data.frame(tiempo, evento, z, edad10, estadio = D$estadio_avanzado, pureza10)
+  cc  <- complete.cases(dat)
+  fit_a <- coxph(Surv(tiempo, evento) ~ z + edad10 + estadio + pureza10, data = dat[cc, ], ties = "breslow")
+  ca    <- summary(fit_a)$coefficients
+  ph_a  <- cox.zph(fit_a, transform = "rank")$table
+
+  res_cox <- bind_rows(res_cox, tibble(
+    gen         = genes[k],
+    HR_uni      = exp(cu[1, "coef"]),
+    IC_inf_uni  = exp(cu[1, "coef"] - 1.96 * cu[1, "se(coef)"]),
+    IC_sup_uni  = exp(cu[1, "coef"] + 1.96 * cu[1, "se(coef)"]),
+    p_uni       = cu[1, "Pr(>|z|)"],
+    pPH_uni     = ph_u["z", "p"],
+    n_adj       = sum(cc),
+    eventos_adj = sum(evento[cc]),
+    HR_adj      = exp(ca["z", "coef"]),
+    IC_inf_adj  = exp(ca["z", "coef"] - 1.96 * ca["z", "se(coef)"]),
+    IC_sup_adj  = exp(ca["z", "coef"] + 1.96 * ca["z", "se(coef)"]),
+    p_adj       = ca["z", "Pr(>|z|)"],
+    pPH_adj     = ph_a["z", "p"]))
+
+  coef_adj <- bind_rows(coef_adj, tibble(
+    modelo   = genes[k],
+    variable = c(paste0(genes[k], " (por DE)"), nom_cov),
+    HR       = exp(ca[, "coef"]),
+    IC_inf   = exp(ca[, "coef"] - 1.96 * ca[, "se(coef)"]),
+    IC_sup   = exp(ca[, "coef"] + 1.96 * ca[, "se(coef)"]),
+    p        = ca[, "Pr(>|z|)"],
+    p_PH     = ph_a[rownames(ca), "p"]))
+}
+res_cox$q_uni <- p.adjust(res_cox$p_uni, method = "BH")
+res_cox$q_adj <- p.adjust(res_cox$p_adj, method = "BH")
+
+cat("================ REGRESIÓN DE COX ================\n")
+cat("HR por cada desviación estándar de log2(TPM+1)\n")
+cat("Ajustado por: edad, estadio (IIB–III vs I–IIA) y pureza ABSOLUTE\n")
+print(res_cox, width = Inf)
+
+viola <- res_cox$gen[res_cox$pPH_uni < 0.05 | res_cox$pPH_adj < 0.05]
+if (length(viola) > 0) {
+  warning("Posible violación de riesgos proporcionales (p < 0.05): ", paste(viola, collapse = ", "),
+          ". Su HR podría cambiar con el tiempo.")
+} else {
+  cat("Supuesto de riesgos proporcionales: sin violaciones en los genes (p >= 0.05).\n")
+}
+cat("\nCoeficientes de los modelos ajustados:\n")
+print(coef_adj, n = Inf, width = Inf)
+```
+
+## 6. Forest plot
+
+Resume el Cox en una sola figura: un renglón por gen con su HR e IC 95 %, univariado (gris) y ajustado (rojo). Si la barra no toca la línea punteada de HR = 1, el efecto es significativo; a la derecha del 1 indica mayor riesgo y a la izquierda, menor riesgo.
+
+```{r forest, fig.width=11, fig.height=6}
+y   <- nG:1
+off <- 0.17
+nom_uni <- "Univariado"
+nom_adj <- "Ajustado (edad, estadio, pureza)"
+
+df_f <- bind_rows(
+  tibble(gen = res_cox$gen, modelo = nom_uni, HR = res_cox$HR_uni, lo = res_cox$IC_inf_uni,
+         hi = res_cox$IC_sup_uni, p = res_cox$p_uni, y = y + off),
+  tibble(gen = res_cox$gen, modelo = nom_adj, HR = res_cox$HR_adj, lo = res_cox$IC_inf_adj,
+         hi = res_cox$IC_sup_adj, p = res_cox$p_adj, y = y - off)) %>%
+  mutate(modelo = factor(modelo, levels = c(nom_uni, nom_adj)),
+         texto  = sprintf("%.2f (%.2f–%.2f)  p = %.3f", HR, lo, hi, p))
+
+lims  <- c(min(df_f$lo) * 0.85, max(df_f$hi) * 1.15)
+x_txt <- lims[2] * 1.25
+
+g <- ggplot(df_f, aes(HR, y, color = modelo, shape = modelo)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.12, linewidth = 0.8) +
+  geom_point(size = 2.6) +
+  geom_text(aes(x = x_txt, label = texto), hjust = 0, size = 3.1, show.legend = FALSE) +
+  annotate("text", x = x_txt, y = nG + 0.7, label = "HR (IC 95 %)", hjust = 0, fontface = "bold", size = 3.2) +
+  annotate("text", x = lims[1], y = nG + 0.7, label = "\u2190 menor riesgo", hjust = 0, size = 2.8, color = "grey30") +
+  annotate("text", x = lims[2], y = nG + 0.7, label = "mayor riesgo \u2192", hjust = 1, size = 2.8, color = "grey30") +
+  scale_x_log10() +
+  scale_y_continuous(breaks = y, labels = res_cox$gen) +
+  scale_color_manual(values = setNames(c("grey45", "#CC1A26"), c(nom_uni, nom_adj))) +
+  scale_shape_manual(values = setNames(c(15, 16), c(nom_uni, nom_adj))) +
+  coord_cartesian(xlim = lims, ylim = c(0.4, nG + 0.9), clip = "off") +
+  labs(x = "Hazard ratio por DE de expresión (IC 95 %, escala log)", y = NULL, color = NULL, shape = NULL,
+       title = sprintf("Regresión de Cox – supervivencia global (n = %d, eventos = %d)", nrow(D), sum(evento))) +
+  theme_minimal() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank(),
+        plot.margin = margin(10, 230, 10, 10))
+print(g)
+ggsave(file.path(carpeta_sal, "Forest_plot_Cox.png"), g, width = 11, height = 1.5 + 0.55 * nG, dpi = resolucion_fig)
+```
+
+## 7. Guardar resultados
+
+Se guardan las tablas de Kaplan–Meier y log-rank, del Cox y los coeficientes completos de los modelos ajustados (incluidas las covariables).
+
+```{r guardar}
+write_csv(res_km,   file.path(carpeta_sal, "Resultados_KM_logrank.csv"))
+write_csv(res_cox,  file.path(carpeta_sal, "Resultados_Cox.csv"))
+write_csv(coef_adj, file.path(carpeta_sal, "Resultados_Cox_coeficientes_ajustados.csv"))
+saveRDS(list(res_km = res_km, res_cox = res_cox, coef_adj = coef_adj, genes = genes),
+        file.path(carpeta_sal, "Resultados_supervivencia.rds"))
+cat(sprintf("\nListo. Resultados y figuras en: %s\n", carpeta_sal))
+```
