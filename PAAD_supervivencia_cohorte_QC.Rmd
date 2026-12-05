@@ -1,0 +1,469 @@
+---
+title: "Cohorte de supervivencia y control de calidad — TCGA-PAAD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+Este documento construye la cohorte para el análisis de supervivencia global (OS) y revisa la calidad de los datos. Aplica ocho filtros en orden: tumor primario, un perfil por paciente, datos clínicos, PDAC, pureza tumoral, muertes no oncológicas, estadio IV y tiempos válidos. El resultado, `Cohorte_supervivencia_OS.csv`, es la entrada del análisis de Kaplan–Meier y Cox.
+
+## 0. Paquetes
+
+Se usan `readr`, `dplyr`, `tidyr` y `stringr` para leer y manipular tablas, `ggplot2` para las gráficas y `survival` para Kaplan–Meier. Si falta alguno, instálalo con `install.packages()`.
+
+```{r paquetes, message=FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(survival)
+```
+
+## 1. Rutas y parámetros
+
+Aquí se indica dónde están los archivos y se fijan las reglas de los filtros. Es la única sección que normalmente hay que editar. También se crean dos tablas vacías que se irán llenando: la bitácora (cuántos pacientes quedan después de cada filtro) y la lista de excluidos (quién salió y por qué).
+
+```{r rutas}
+ruta_base    <- "C:/PAP Keyla Otoño 2026/Downloaded_Data_Cohort_Pancreas"
+ruta_sheet   <- file.path(ruta_base, "gdc_sample_sheet.2026-09-24.tsv")
+ruta_clinico <- file.path(ruta_base, "clinical.cart.2026-09-24", "clinical.tsv")
+ruta_follow  <- file.path(ruta_base, "clinical.cart.2026-09-24", "follow_up.tsv")  # opcional
+ruta_pureza  <- file.path(ruta_base, "TCGA_mastercalls.abs_tables_JSedit.fixed.txt")
+ruta_tpm     <- file.path(ruta_base, "RPPA_genesInteres_TPM.csv")
+carpeta_sal  <- file.path(ruta_base, "Resultados_Supervivencia_R")
+
+modo_pdac                 <- "excluir_NE"  # "excluir_NE": todo excepto neuroendocrinos
+                                           # "estricto":   sólo 8500/3 (Infiltrating duct carcinoma)
+umbral_pureza             <- 0.30
+excluir_sin_pureza        <- TRUE   # muestras sin valor de pureza ABSOLUTE
+excluir_causa_desconocida <- FALSE  # muertes con causa de muerte desconocida
+excluir_sin_estadio       <- FALSE  # pacientes sin estadio patológico
+dias_por_mes              <- 30.4375
+resolucion_fig            <- 200    # dpi de las figuras (300 si son para publicación)
+
+dir.create(carpeta_sal, showWarnings = FALSE, recursive = TRUE)
+
+bitacora  <- tibble(paso = character(), perfiles = integer(), pacientes = integer())
+excluidos <- tibble(paciente = character(), sample_barcode = character(), motivo = character())
+```
+
+## 2. Funciones auxiliares
+
+Funciones pequeñas que se usan en todo el documento: leer los `.tsv` de GDC como texto, convertir sus marcas de vacío (`'--`, `Not Reported`, `Unknown`) en `NA`, resumir varias filas de un paciente en una sola, aplicar un filtro anotándolo en la bitácora, y calcular la mediana de una curva Kaplan–Meier.
+
+```{r funciones}
+leer_tsv_texto <- function(ruta) {
+  read_tsv(ruta, col_types = cols(.default = col_character()),
+           quote = "", progress = FALSE, show_col_types = FALSE)
+}
+
+limpiar <- function(x) {
+  x <- str_trim(as.character(x))
+  x[is.na(x) | x == "" | x %in% c("'--", "--") |
+    tolower(x) %in% c("not reported", "unknown")] <- NA
+  x
+}
+
+primer_valor <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) NA_character_ else x[1]
+}
+
+max_num <- function(x) {
+  x <- suppressWarnings(as.numeric(x))
+  if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+}
+
+filtrar <- function(df, conservar, paso, motivo) {
+  conservar <- coalesce(conservar, FALSE)
+  excluidos <<- bind_rows(excluidos, tibble(paciente       = df$paciente[!conservar],
+                                            sample_barcode = df$sample_barcode[!conservar],
+                                            motivo         = motivo))
+  df <- df[conservar, , drop = FALSE]
+  bitacora <<- add_row(bitacora, paso = paso, perfiles = nrow(df),
+                       pacientes = n_distinct(df$paciente))
+  cat(sprintf("%-42s -> %4d perfiles | %4d pacientes (excluidos: %d)\n",
+              paso, nrow(df), n_distinct(df$paciente), sum(!conservar)))
+  df
+}
+
+mediana_km <- function(tiempo, evento) {
+  fit <- survfit(Surv(tiempo, evento) ~ 1)
+  unname(summary(fit)$table["median"])
+}
+
+guardar_ggplot <- function(g, archivo, ancho = 7, alto = 4.5) {
+  print(g)
+  ggsave(file.path(carpeta_sal, archivo), g, width = ancho, height = alto, dpi = resolucion_fig)
+}
+```
+
+## 3. Perfiles de RNA-seq: sample sheet + TPM de los genes de interés
+
+Se juntan dos fuentes: el archivo TPM con la expresión de los genes de interés (una fila por archivo de RNA-seq) y el sample sheet de GDC, que traduce el UUID de cada archivo a su barcode TCGA. Del barcode se obtienen el ID del paciente (12 primeros caracteres) y el tipo de muestra (caracteres 14–15).
+
+```{r perfiles}
+S <- leer_tsv_texto(ruta_sheet) %>%
+  filter(str_ends(`File Name`, "augmented_star_gene_counts.tsv"))
+
+TPMv  <- read_csv(ruta_tpm, show_col_types = FALSE, progress = FALSE)
+genes <- names(TPMv)[-(1:2)]
+cat(sprintf("Genes en el archivo TPM (%d): %s\n\n", length(genes), paste(genes, collapse = ", ")))
+
+# La carpeta UUID (file_uuid) es el "File ID" del sample sheet
+hay <- TPMv$file_uuid %in% S$`File ID`
+if (any(!hay)) warning(sprintf("%d perfiles del archivo TPM no están en el sample sheet; se descartan.", sum(!hay)))
+
+perf <- TPMv[hay, ] %>%
+  mutate(sample_barcode = S$`Sample ID`[match(file_uuid, S$`File ID`)],  # TCGA-XX-XXXX-01A
+         paciente       = substr(sample_barcode, 1, 12),                  # TCGA-XX-XXXX
+         tipo_muestra   = substr(sample_barcode, 14, 15))
+
+bitacora <- add_row(bitacora, paso = "Perfiles RNA-seq (STAR)", perfiles = nrow(perf),
+                    pacientes = n_distinct(perf$paciente))
+cat(sprintf("%-42s -> %4d perfiles | %4d pacientes\n", "Perfiles RNA-seq (STAR)",
+            nrow(perf), n_distinct(perf$paciente)))
+```
+
+## 4. Filtro 1: sólo tumor primario
+
+TCGA indica el tipo de muestra dentro del barcode (01 = tumor primario, 11 = tejido normal, 06 = metástasis). Sólo se conservan los tumores primarios, para que todos los perfiles representen lo mismo: el tumor original del paciente.
+
+```{r tumor-primario}
+count(perf, tipo_muestra)
+perf <- filtrar(perf, perf$tipo_muestra == "01", "Tumor primario (01)", "No es tumor primario")
+```
+
+## 5. Filtro 2: un perfil por paciente
+
+Si un paciente tuviera dos perfiles tumorales, contaría doble en el análisis. Se conserva uno solo, elegido con una regla fija (vial A antes que B; con empate, el primer barcode en orden alfabético) para que el resultado sea siempre el mismo.
+
+```{r un-perfil}
+perf      <- arrange(perf, paciente, sample_barcode, file_uuid)
+conservar <- !duplicated(perf$paciente)
+
+if (any(!conservar)) {
+  cat("Pacientes con más de un perfil tumoral:\n")
+  print(filter(perf, paciente %in% perf$paciente[!conservar]) %>%
+          select(paciente, sample_barcode, file_uuid))
+}
+perf <- filtrar(perf, conservar, "Un perfil por paciente", "Perfil duplicado del paciente")
+```
+
+## 6. Datos clínicos: una fila por paciente
+
+El archivo clínico repite a cada paciente en varias filas y marca los vacíos con `'--`. Este chunk limpia los vacíos, deja sólo el diagnóstico primario y resume todo en una fila por paciente: para textos toma el primer valor disponible y para días el valor más alto. El último seguimiento se completa con `follow_up.tsv`. Al final se verifica que los días se cuenten desde el diagnóstico (`index_date`).
+
+```{r clinico}
+C <- leer_tsv_texto(ruta_clinico)
+cols <- c("cases.submitter_id", "cases.index_date",
+          "demographic.vital_status", "demographic.days_to_death",
+          "demographic.cause_of_death", "demographic.age_at_index",
+          "diagnoses.days_to_last_follow_up", "diagnoses.primary_diagnosis",
+          "diagnoses.morphology", "diagnoses.ajcc_pathologic_stage",
+          "diagnoses.ajcc_pathologic_m", "diagnoses.diagnosis_is_primary_disease")
+faltan <- setdiff(cols, names(C))
+if (length(faltan) > 0) stop("Columnas no encontradas en clinical.tsv: ", paste(faltan, collapse = ", "))
+C <- mutate(C, across(all_of(cols), limpiar))
+
+# Quitar las filas de diagnósticos que no son la enfermedad primaria
+es_prim <- tolower(C$diagnoses.diagnosis_is_primary_disease)
+C <- C[is.na(es_prim) | es_prim != "false", ]
+
+clin <- C %>%
+  filter(!is.na(cases.submitter_id)) %>%
+  group_by(paciente = cases.submitter_id) %>%
+  summarise(index_date           = primer_valor(cases.index_date),
+            vital_status         = primer_valor(demographic.vital_status),
+            causa_muerte         = primer_valor(demographic.cause_of_death),
+            diagnostico          = primer_valor(diagnoses.primary_diagnosis),
+            morfologia           = primer_valor(diagnoses.morphology),
+            estadio              = primer_valor(diagnoses.ajcc_pathologic_stage),
+            ajcc_m               = primer_valor(diagnoses.ajcc_pathologic_m),
+            dias_muerte          = max_num(demographic.days_to_death),
+            edad                 = max_num(demographic.age_at_index),
+            dias_ult_seguimiento = max_num(diagnoses.days_to_last_follow_up),
+            .groups = "drop")
+
+# Último seguimiento: también se revisa follow_up.tsv (si existe) y se toma el máximo
+if (file.exists(ruta_follow)) {
+  Fu    <- leer_tsv_texto(ruta_follow)
+  col_f <- "follow_ups.days_to_follow_up"
+  if (col_f %in% names(Fu)) {
+    seg <- tibble(paciente = limpiar(Fu$cases.submitter_id),
+                  d        = limpiar(Fu[[col_f]])) %>%
+      group_by(paciente) %>%
+      summarise(d_max = max_num(d), .groups = "drop")
+    clin <- clin %>%
+      left_join(seg, by = "paciente") %>%
+      mutate(dias_ult_seguimiento = pmax(dias_ult_seguimiento, d_max, na.rm = TRUE)) %>%
+      select(-d_max)
+    cat("Último seguimiento complementado con follow_up.tsv\n")
+  }
+}
+
+cat(sprintf("Pacientes en clinical.tsv: %d\n", nrow(clin)))
+cat("index_date (los días deben contarse desde el diagnóstico):\n")
+count(clin, index_date)
+```
+
+## 7. Filtro 3: con datos clínicos
+
+Se unen la expresión y la información clínica. Un paciente con RNA-seq pero sin datos clínicos no tiene tiempo ni evento, así que no puede entrar al análisis de supervivencia.
+
+```{r con-clinico}
+perf <- filtrar(perf, perf$paciente %in% clin$paciente, "Con datos clínicos", "Sin datos clínicos")
+coh  <- left_join(perf, clin, by = "paciente")
+```
+
+## 8. Filtro 4: sólo PDAC
+
+Se muestran todas las histologías y se conservan sólo los adenocarcinomas ductales. Los tumores neuroendocrinos (morfología 824x) son otra enfermedad, con otro pronóstico; mezclarlos sesgaría los resultados.
+
+```{r pdac}
+cat("Histologías en la cohorte:\n")
+count(coh, diagnostico, morfologia)
+
+es_ne <- coalesce(str_starts(coh$morfologia, "824"), FALSE) |
+         coalesce(str_detect(tolower(coh$diagnostico), "neuroendocrine"), FALSE)
+es_pdac <- switch(modo_pdac,
+  excluir_NE = !es_ne & !is.na(coh$diagnostico),
+  estricto   = coalesce(str_starts(coh$morfologia, "8500"), FALSE),
+  stop('modo_pdac debe ser "excluir_NE" o "estricto".'))
+
+coh <- filtrar(coh, es_pdac, paste0("PDAC (", modo_pdac, ")"), "No es PDAC")
+```
+
+## 9. Filtro 5: pureza tumoral ABSOLUTE (PanCanAtlas)
+
+La pureza es la fracción de células tumorales en la muestra; en PDAC suele ser baja por el estroma abundante. Se toma del archivo ABSOLUTE, uniendo por los 15 primeros caracteres del barcode (`TCGA-XX-XXXX-01`). Las muestras con pureza menor al umbral, o sin dato, se excluyen porque su expresión refleja más al estroma que al tumor. El histograma muestra la distribución antes de filtrar.
+
+```{r pureza, warning=FALSE}
+P <- leer_tsv_texto(ruta_pureza)
+if (!all(c("array", "purity") %in% names(P))) {
+  stop("El archivo de pureza no tiene las columnas 'array' y 'purity'. Columnas: ",
+       paste(names(P), collapse = ", "))
+}
+P <- P %>%
+  transmute(muestra15 = limpiar(array), pureza = suppressWarnings(as.numeric(limpiar(purity)))) %>%
+  filter(!is.na(muestra15)) %>%
+  distinct(muestra15, .keep_all = TRUE)
+
+coh <- coh %>%
+  mutate(muestra15 = substr(sample_barcode, 1, 15)) %>%
+  left_join(P, by = "muestra15")
+
+cat(sprintf("Pureza ABSOLUTE disponible: %d de %d | mediana = %.2f | < %.2f: %d\n",
+            sum(!is.na(coh$pureza)), nrow(coh), median(coh$pureza, na.rm = TRUE),
+            umbral_pureza, sum(coh$pureza < umbral_pureza, na.rm = TRUE)))
+
+g <- ggplot(coh, aes(pureza)) +
+  geom_histogram(breaks = seq(0, 1, 0.05), fill = "grey60", color = "white") +
+  geom_vline(xintercept = umbral_pureza, linetype = "dashed", color = "red", linewidth = 0.8) +
+  annotate("text", x = umbral_pureza, y = Inf, vjust = 1.5, hjust = -0.05, color = "red",
+           label = sprintf("umbral = %.2f", umbral_pureza)) +
+  labs(x = "Pureza tumoral (ABSOLUTE)", y = "Muestras",
+       title = sprintf("Pureza antes del filtro (n = %d con dato)", sum(!is.na(coh$pureza)))) +
+  theme_minimal()
+guardar_ggplot(g, "QC_pureza.png")
+
+pasa_pureza <- coalesce(coh$pureza >= umbral_pureza, FALSE)
+if (!excluir_sin_pureza) pasa_pureza <- pasa_pureza | is.na(coh$pureza)
+coh <- filtrar(coh, pasa_pureza, sprintf("Pureza >= %.2f", umbral_pureza), "Pureza baja o sin dato")
+```
+
+## 10. Filtro 6: exclusión de muertes no relacionadas al cáncer
+
+En supervivencia, cada muerte cuenta como evento. Si el paciente murió por una causa ajena al cáncer, ese evento no informa sobre el tumor. Se excluyen las muertes con una causa registrada distinta de "Cancer Related"; las de causa desconocida se conservan (configurable en la sección 1).
+
+```{r causa-muerte}
+cat("Causa de muerte (pacientes Dead):\n")
+count(filter(coh, vital_status == "Dead"), causa_muerte)
+
+muerto     <- coalesce(coh$vital_status == "Dead", FALSE)
+causa_onco <- coalesce(tolower(coh$causa_muerte) == "cancer related", FALSE)
+causa_desc <- is.na(coh$causa_muerte)
+no_onco    <- muerto & !causa_onco & !causa_desc
+quitar     <- no_onco | (excluir_causa_desconocida & muerto & causa_desc)
+cat(sprintf("Muertes no oncológicas: %d | con causa desconocida: %d (excluidas: %s)\n",
+            sum(no_onco), sum(muerto & causa_desc), excluir_causa_desconocida))
+
+coh <- filtrar(coh, !quitar, "Sin muertes no oncológicas", "Muerte no relacionada al cáncer")
+```
+
+## 11. Filtro 7: exclusión de estadio IV (metástasis)
+
+Los pacientes con metástasis a distancia tienen un pronóstico muy distinto y normalmente no se operan. Se excluyen para que la cohorte sea homogénea: enfermedad localizada o localmente avanzada.
+
+```{r estadio-iv}
+cat("Estadio patológico AJCC:\n")
+count(coh, estadio)
+
+es_iv       <- coalesce(str_starts(coh$estadio, "Stage IV"), FALSE) |
+               coalesce(str_starts(coh$ajcc_m, "M1"), FALSE)
+sin_estadio <- is.na(coh$estadio)
+cat(sprintf("Estadio IV o M1: %d | sin estadio: %d (excluidos: %s)\n",
+            sum(es_iv), sum(sin_estadio), excluir_sin_estadio))
+
+coh <- filtrar(coh, !(es_iv | (excluir_sin_estadio & sin_estadio)), "Sin estadio IV", "Estadio IV / M1")
+```
+
+## 12. Variables de supervivencia (OS) y filtro 8: datos válidos
+
+Se construye el desenlace: evento = 1 si el paciente murió y 0 si sigue vivo (censurado). El tiempo va hasta la muerte o hasta el último seguimiento y se convierte a meses. Se reportan inconsistencias del registro y se excluyen tiempos faltantes o iguales a cero.
+
+```{r supervivencia}
+coh <- coh %>%
+  mutate(evento       = as.integer(coalesce(vital_status == "Dead", FALSE)),
+         tiempo_dias  = if_else(evento == 1, dias_muerte, dias_ult_seguimiento),
+         tiempo_meses = tiempo_dias / dias_por_mes)
+
+# Inconsistencias que vale la pena revisar a mano
+sin_vital        <- is.na(coh$vital_status)
+muerto_sin_fecha <- coh$evento == 1 & is.na(coh$dias_muerte)
+vivo_con_fecha   <- coalesce(coh$vital_status == "Alive", FALSE) & !is.na(coh$dias_muerte)
+seg_tras_muerte  <- coh$evento == 1 & coalesce(coh$dias_ult_seguimiento > coh$dias_muerte, FALSE)
+cat("\nQC de supervivencia:\n")
+cat(sprintf("  Sin vital_status:                    %d\n", sum(sin_vital)))
+cat(sprintf("  Dead sin days_to_death:              %d\n", sum(muerto_sin_fecha)))
+cat(sprintf("  Alive con days_to_death:             %d\n", sum(vivo_con_fecha)))
+cat(sprintf("  Seguimiento posterior a la muerte:   %d\n", sum(seg_tras_muerte)))
+cat(sprintf("  Tiempo faltante o <= 0:              %d\n",
+            sum(is.na(coh$tiempo_dias) | coh$tiempo_dias <= 0, na.rm = TRUE)))
+
+valido <- !sin_vital & !is.na(coh$tiempo_dias) & coh$tiempo_dias > 0
+coh <- filtrar(coh, valido, "Supervivencia válida (tiempo > 0)", "Tiempo o estado vital inválido")
+```
+
+## 13. Bitácora de filtros
+
+Resumen del flujo de pacientes: cuántos quedan tras cada filtro y cuántos salieron por cada motivo. Es la base del diagrama de flujo de la cohorte.
+
+```{r bitacora}
+print(bitacora)
+cat("Excluidos por motivo:\n")
+count(excluidos, motivo)
+```
+
+## 14. QC de la cohorte final: supervivencia y covariables
+
+Describe la cohorte final: eventos y censurados, mediana de supervivencia, mediana de seguimiento (Kaplan–Meier inverso), cuántas covariables admite el modelo de Cox (≈1 por cada 10 eventos), edad, estadio y si la pureza difiere entre vivos y muertos. Grafica la curva Kaplan–Meier global y la distribución de tiempos.
+
+```{r qc-cohorte}
+n_ev    <- sum(coh$evento)
+n_cen   <- sum(coh$evento == 0)
+med_os  <- mediana_km(coh$tiempo_meses, coh$evento)
+med_seg <- mediana_km(coh$tiempo_meses, 1 - coh$evento)   # Kaplan–Meier inverso
+
+# Estadio agrupado (I / II / III)
+coh <- coh %>%
+  mutate(estadio_grupo = case_when(str_starts(estadio, "Stage III") ~ "III",
+                                   str_starts(estadio, "Stage II")  ~ "II",
+                                   str_starts(estadio, "Stage I")   ~ "I",
+                                   TRUE ~ NA_character_))
+
+cat("\n================ COHORTE FINAL ================\n")
+cat(sprintf("Pacientes: %d | eventos (Dead): %d | censurados (Alive): %d\n", nrow(coh), n_ev, n_cen))
+cat(sprintf("Mediana de OS: %.1f meses | mediana de seguimiento (KM inverso): %.1f meses\n", med_os, med_seg))
+cat(sprintf("Eventos por variable: con %d eventos, el Cox admite ~%d covariables (regla de 10 EPV)\n",
+            n_ev, floor(n_ev / 10)))
+cat(sprintf("Edad: mediana %.0f años (rango %.0f–%.0f), faltantes: %d\n",
+            median(coh$edad, na.rm = TRUE), min(coh$edad, na.rm = TRUE),
+            max(coh$edad, na.rm = TRUE), sum(is.na(coh$edad))))
+cat("Estadio agrupado:\n")
+count(coh, estadio_grupo) %>% mutate(porcentaje = round(100 * n / sum(n), 1))
+
+p_pur <- wilcox.test(coh$pureza[coh$evento == 1], coh$pureza[coh$evento == 0], exact = FALSE)$p.value
+cat(sprintf("Pureza Dead vs Alive (Wilcoxon): p = %.3f\n", p_pur))
+
+# Curva Kaplan–Meier global (con IC 95 % y marcas de censura)
+fit_global <- survfit(Surv(tiempo_meses, evento) ~ 1, data = coh, conf.type = "plain")
+dibujar_km <- function() {
+  plot(fit_global, conf.int = TRUE, mark.time = TRUE, ylim = c(0, 1),
+       xlab = "Meses desde el diagnóstico", ylab = "Supervivencia global",
+       main = sprintf("Kaplan–Meier, cohorte final (n = %d, eventos = %d)", nrow(coh), n_ev))
+  legend("topright", legend = c("S(t)", "IC 95 %", "Censura"),
+         lty = c(1, 2, NA), pch = c(NA, NA, 3), bty = "n")
+}
+dibujar_km()
+png(file.path(carpeta_sal, "QC_KM_global.png"), width = 7, height = 5, units = "in", res = resolucion_fig)
+dibujar_km()
+invisible(dev.off())
+
+g <- coh %>%
+  mutate(grupo = if_else(evento == 1, "Dead (evento)", "Alive (censurado)")) %>%
+  ggplot(aes(tiempo_meses, fill = grupo)) +
+  geom_histogram(binwidth = 3, boundary = 0, position = "identity", alpha = 0.6) +
+  labs(x = "Meses", y = "Pacientes", fill = NULL, title = "Distribución de tiempos") +
+  theme_minimal()
+guardar_ggplot(g, "QC_tiempos.png")
+```
+
+## 15. QC de la expresión de los genes de interés
+
+Revisa que los genes sean aptos para el análisis: qué tan expresados están, si alguno está apagado en muchas muestras (entonces dividir por la mediana no tendría sentido), si hay valores extremos y qué tan correlacionados están entre sí.
+
+```{r qc-expresion}
+X <- as.matrix(coh[, genes])   # TPM
+L <- log2(X + 1)               # escala para el análisis
+Z <- scale(L)
+
+QC_expr <- tibble(gen             = genes,
+                  TPM_mediana     = apply(X, 2, median),
+                  pct_TPM_menor_1 = 100 * colMeans(X < 1),
+                  n_atipicos_z3   = colSums(abs(Z) > 3))
+cat("\nQC de expresión (cohorte final):\n")
+print(QC_expr)
+bajo <- QC_expr$gen[QC_expr$pct_TPM_menor_1 > 50]
+if (length(bajo) > 0) {
+  warning("Genes con TPM < 1 en más de la mitad de las muestras (dividir por mediana no es informativo): ",
+          paste(bajo, collapse = ", "))
+}
+
+g <- as_tibble(L) %>%
+  pivot_longer(everything(), names_to = "gen", values_to = "log2TPM") %>%
+  mutate(gen = factor(gen, levels = genes)) %>%
+  ggplot(aes(gen, log2TPM)) +
+  geom_boxplot(fill = "grey85") +
+  labs(x = NULL, y = expression(log[2]*"(TPM + 1)"), title = "Expresión de los genes de interés") +
+  theme_minimal()
+guardar_ggplot(g, "QC_expresion_boxplot.png")
+
+R <- cor(L, method = "spearman")
+g <- as.data.frame(as.table(R)) %>%
+  rename(gen1 = Var1, gen2 = Var2, rho = Freq) %>%
+  ggplot(aes(gen1, gen2, fill = rho)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", rho)), size = 3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-1, 1)) +
+  labs(x = NULL, y = NULL, fill = "rho",
+       title = "Correlación de Spearman entre genes (colinealidad para el Cox multivariado)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+guardar_ggplot(g, "QC_correlacion_genes.png", ancho = 7, alto = 6)
+```
+
+## 16. Guardar
+
+Se guarda la cohorte final (una fila por paciente con tiempo, evento, covariables y expresión en log2), la bitácora, la lista de excluidos y el QC. `Cohorte_supervivencia_OS.csv` es la entrada del análisis de Kaplan–Meier y Cox.
+
+```{r guardar}
+for (g_i in genes) coh[[paste0("log2_", g_i)]] <- L[, g_i]
+
+cols_sal <- c("paciente", "sample_barcode", "file_uuid", "tiempo_dias", "tiempo_meses", "evento",
+              "vital_status", "causa_muerte", "edad", "estadio", "estadio_grupo", "pureza",
+              "diagnostico", "morfologia", paste0("log2_", genes))
+Cohorte_OS <- coh[, cols_sal]
+
+write_csv(Cohorte_OS, file.path(carpeta_sal, "Cohorte_supervivencia_OS.csv"))
+write_csv(bitacora,   file.path(carpeta_sal, "Bitacora_filtros.csv"))
+write_csv(excluidos,  file.path(carpeta_sal, "Pacientes_excluidos.csv"))
+write_csv(QC_expr,    file.path(carpeta_sal, "QC_expresion.csv"))
+saveRDS(list(Cohorte_OS = Cohorte_OS, bitacora = bitacora, excluidos = excluidos,
+             QC_expr = QC_expr, genes = genes),
+        file.path(carpeta_sal, "Cohorte_supervivencia_OS.rds"))
+
+cat(sprintf("\nListo. Archivos guardados en: %s\n", carpeta_sal))
+```
